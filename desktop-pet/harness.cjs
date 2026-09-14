@@ -10,6 +10,8 @@ const { shouldLimitFollowUps, withoutTrailingQuestions } = require('./follow-up.
 const { focusPrompt, readFocusEnvelope, focusReply, focusPermission, focusSchema, explicitMinutes } = require('./focus-tools.cjs')
 const { availableReminderTools, reminderSchema, readReminderEnvelope, REMINDER_PROMPT } = require('./reminder-tools.cjs')
 const { TaskMemory, compactHistory, TASK_MEMORY_PROMPT } = require('./task-memory.cjs')
+const { parsePlan } = require('./organizer-service.cjs')
+const { organizerRequest } = require('./organizer-intent.cjs')
 
 const OLLAMA_URL = 'http://127.0.0.1:11434'
 const MODEL_KEEP_ALIVE = '10m'
@@ -32,7 +34,7 @@ function trimHistory(messages) {
 }
 
 class PetHarness {
-  constructor({ directory, fetchImpl = fetch, onChange = () => {}, memoryIdleMs = 800, memoryTimeoutMs = 20000, focusTools = null, reminderTools = null }) {
+  constructor({ directory, fetchImpl = fetch, onChange = () => {}, memoryIdleMs = 800, memoryTimeoutMs = 20000, focusTools = null, reminderTools = null, organizerTools = null }) {
     this.file = path.join(directory, 'state.json')
     this.logFile = path.join(directory, 'runs.jsonl')
     this.memoryLogFile = path.join(directory, 'memory-runs.jsonl')
@@ -40,6 +42,7 @@ class PetHarness {
     this.onChange = onChange
     this.focusTools = focusTools
     this.reminderTools = reminderTools
+    this.organizerTools = organizerTools
     this.taskMemory = reminderTools?.host ? new TaskMemory({ host: reminderTools.host, now: () => reminderTools.now?.() ?? Date.now() }) : null
     this.focus = { running: false }
     this.focusNotice = null
@@ -99,6 +102,7 @@ class PetHarness {
       reaction: this.reaction ? { ...this.reaction } : null,
       focus: { ...this.focus }, focusNotice: this.focusNotice ? { ...this.focusNotice } : null,
       reminders: this.reminderTools?.snapshot() || null,
+      organizer: this.organizerTools?.snapshot() || null,
       memory: this.taskMemory?.snapshot() || null,
       chatPreferences: chatPreferenceValues(this.chatPreferences),
     }
@@ -262,6 +266,7 @@ class PetHarness {
     // Accept the new message before cancelling: a failed save must not interrupt a valid reply.
     try { this.save() } catch (error) { this.messages = previous; this.userSequence = previousSequence; this.chatPreferences = previousPreferences; throw error }
     this.cancelMemoryReview('chat-priority')
+    if (['planning', 'preview'].includes(this.organizerTools?.status)) this.organizerTools.cancel()
     const run = {
       id: randomUUID(), model: this.model, controller: new AbortController(), status: 'running',
       startedAt: new Date().toISOString(), startedTick: performance.now(), firstTokenMs: null, modelFirstTokenMs: null,
@@ -270,6 +275,7 @@ class PetHarness {
       rawReply: '', limitFollowUps: shouldLimitFollowUps(preferences.effective, text), followUpsRemoved: 0,
       turnPreferenceHints: preferences.hintedKeys,
       preferencesUpdated: preferences.updatedKeys,
+      organizerRequest: this.organizerTools ? organizerRequest(text) : null,
       messages: [{ role: 'system', content: `${PERSONALITY}\n\n${preferencePrompt(preferences.effective)}\n\n${REACTION_PROMPT}` }, ...this.messages.map(({ role, content, interrupted }, index) => ({
         role, content: role === 'assistant' && interrupted ? `${content}\n（回复已中断，以上是已经说出的部分。）`
           : index === this.messages.length - 1 ? content + preferenceReminder(preferences.effective) : content,
@@ -334,16 +340,35 @@ class PetHarness {
       run.contextUsage = { historyChars: run.messages.slice(1).reduce((sum, m) => sum + m.content.length, 0),
         memoryChars: JSON.stringify(run.memoryContext || {}).length, historyMessages: run.messages.length - 1 }
     }
+    if (this.organizerTools && !['material', 'capability-question'].includes(focusPermission(text))) {
+      if (!run.reminderProtocol) {
+        run.reminderProtocol = true; run.focusProtocol = false
+        run.reminderContext = { reminders: [] }; run.availableTools = ['none']
+        run.messages[0].content = [PERSONALITY, preferencePrompt(preferences.effective), ACTION_GUIDE,
+          '输出 JSON：assessment 概括意图；decision 包含 action 和 params；response 包含 text 和 visual。普通聊天选择 none，params={}。'].join('\n\n')
+      }
+      if (run.organizerRequest) run.availableTools.push('skill.load')
+      run.messages[0].content += '\n\n按需技能目录（详细规则仅在选择后加载）：' + JSON.stringify(this.organizerTools.catalog())
+        + '\n用户明确请求整理当前桌面时，调用 skill.load，params 仅包含所选 skillId。默认按类型；明确按项目或用途时选按项目。'
+        + '用户要求整理时先生成预览方案，必须由用户在预览中点击确认才移动文件。优先使用已有收纳盒，确实没有合适的才新建。否定、假设、未来安排、能力询问或只讨论实现方法时选 none。'
+      const organizerState = this.organizerTools.snapshot()
+      if (organizerState.plan?.results.length) run.messages[0].content += '\n最近一次桌面整理真实回执：' + JSON.stringify({
+        status: organizerState.status, at: organizerState.plan.createdAt,
+        results: organizerState.plan.results.map(result => ({ name: organizerState.plan.files.find(file => file.id === result.fileId)?.name,
+          status: result.status, message: result.message })),
+      }) + '\n询问刚才整理结果时依据此回执回答，不重新生成方案，不推测未记录的操作。'
+    }
     this.activeRun = run
     if (previousRun) this.endRun(previousRun, 'cancelled', 'superseded')
     this.error = ''
     this.reaction = null
     this.emit()
-    this.running = this.generate(run)
+    this.running = run.organizerRequest ? this.organize(run, run.organizerRequest.skillId) : this.generate(run)
   }
 
   stop(reason = 'user-stop') {
     this.cancelMemoryReview(reason)
+    if (['planning', 'executing'].includes(this.organizerTools?.status)) this.organizerTools.cancel()
     if (this.activeRun) this.finishRun(this.activeRun, 'cancelled', reason)
   }
 
@@ -355,6 +380,7 @@ class PetHarness {
     try { this.save() } catch (error) { Object.assign(this, previous); throw error }
 
     this.cancelMemoryReview('conversation-reset')
+    this.organizerTools?.cancel()
     this.taskMemory?.reset()
     const run = this.activeRun
     this.activeRun = null
@@ -484,6 +510,7 @@ class PetHarness {
 
   finishRun(run, status, reason = null, error = '') {
     if (!this.isCurrent(run)) return
+    if (status !== 'completed' && this.organizerTools?.status === 'planning') this.organizerTools.cancel()
     this.messages = trimHistory([...this.messages, ...replyMessage(run, status !== 'completed')])
     this.activeRun = null
     this.error = error
@@ -493,6 +520,37 @@ class PetHarness {
     try { this.save() } catch { this.error = '聊天记录未能保存，请检查桌宠数据目录是否可写。' }
     this.emit()
     if (status === 'completed') this.scheduleMemoryReview()
+  }
+
+  async organize(run, skillId) {
+    if (!this.isCurrent(run)) return
+    clearTimeout(run.timeout); clearTimeout(run.firstResponseTimeout)
+    run.timeout = setTimeout(() => this.finishRun(run, 'failed', 'timeout', '整理分析超时，请再试一次。'), 120000)
+    run.reply = '正在分析文件用途并生成整理方案，确认后才会移动…'; this.emit()
+    try {
+      const result = await this.organizerTools.prepare(skillId, run.userText, async ({ system, input, schema }) => {
+        const response = await this.fetch(`${OLLAMA_URL}/api/chat`, {
+          method: 'POST', signal: run.controller.signal, headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ model: run.model, stream: false, think: false, keep_alive: MODEL_KEEP_ALIVE,
+            messages: [{ role: 'system', content: system }, { role: 'user', content: JSON.stringify(input) }],
+            format: schema, options: { temperature: 0.1, num_predict: 8192, num_ctx: 16384 } }),
+        })
+        if (!response.ok) throw new Error('整理方案生成失败，请检查本地模型后重试。')
+        const document = await response.json()
+        if (!this.isCurrent(run)) throw new Error('整理已停止。')
+        if (document.done !== true || document.error || typeof document.message?.content !== 'string'
+          || document.message.content.length > 128000) throw new Error('整理方案未完整生成，文件未移动。')
+        const plan = parsePlan(document.message.content)
+        // The model timeout does not interrupt an accepted batch of file moves.
+        clearTimeout(run.timeout)
+        return plan
+      }, () => this.isCurrent(run), run.messages.filter(message => message.role === 'user').map(message => message.content))
+      if (!this.isCurrent(run)) return
+      run.reply = result.text; run.toolDecision = { name: 'skill.load', skillId, status: result.status }
+      this.finishRun(run, 'completed')
+    } catch (error) {
+      this.finishRun(run, 'failed', 'error', error instanceof TypeError ? '未连接 Ollama，请先启动本地模型服务。' : error.message)
+    } finally { clearTimeout(run.timeout) }
   }
 
   async generate(run) {
@@ -572,6 +630,9 @@ class PetHarness {
         }
         if (envelope.tool) {
           if (!run.availableTools.includes(envelope.tool.name)) throw new Error(run.focusProtocol ? '当前计时状态不支持这项操作，这次没有执行。' : '这项操作不在本轮支持范围内，这次没有执行。')
+          if (envelope.tool.name === 'skill.load') {
+            await this.organize(run, envelope.tool.skillId); return
+          }
           const isMemory = /^(?:memory\.|task\.)/.test(envelope.tool.name)
           const isReminder = !envelope.tool.name.startsWith('focus.')
           const duration = envelope.tool.name === 'focus.start' ? explicitMinutes(run.userText) : null

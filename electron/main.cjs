@@ -7,6 +7,9 @@ const { promisify } = require('node:util')
 const { resolveWindowsLoginLauncherPath } = require('./login-item-path.cjs')
 const { installSafeConsole } = require('./safe-console.cjs')
 const { initializePortableData } = require('./portable-data.cjs')
+const { reconcileShortcutUpdates } = require('./organizer-shortcut-updates.cjs')
+const { retryOrganizerMove, organizerReleaseError } = require('./organizer-move-core.cjs')
+const { createOrganizerAgentHost } = require('./organizer-agent-host.cjs')
 const { createWidget: createWidgetModel, safeWidgetPatch } = require('./widget-model.cjs')
 const { createDesktopPet } = require('../desktop-pet/main.cjs')
 const { createFocusHost } = require('../desktop-pet/focus-host.cjs')
@@ -166,6 +169,7 @@ let quitAfterRestore = false
 let restoreGuardianProcess = null
 let restoreGuardianSessionPath = ''
 let organizerStorageReconcileRetryTimer = null
+let organizerShortcutUpdateTimer = null
 let snapshotMutationTail = Promise.resolve()
 let snapshotRestoreInProgress = false
 let workspaceMutationTail = Promise.resolve()
@@ -1041,8 +1045,8 @@ const restoreDesktopIconPositions = async (entries) => {
     return 0
   }
   desktopIconPositionCacheUpdatedAt = 0
-  if (status.missingRequired.length) {
-    console.warn(`[desktop-icons] ${status.missingRequired.length} icon(s) did not settle at the saved position`)
+  if (status.missingRequired.length || status.stable === false) {
+    console.warn(`[desktop-icons] layout did not settle at the saved positions (missing=${status.missingRequired.length})`)
   }
   return status.matched
 }
@@ -1135,19 +1139,7 @@ const movePath = async (sourcePath, destinationPath, options = {}) => {
 }
 
 const movePathWithTransientRetry = async (sourcePath, destinationPath, options = {}) => {
-  const retryDelays = Array.isArray(options.retryDelays)
-    ? options.retryDelays
-    : [80, 180, 360, 720]
-  for (let attempt = 0; ; attempt += 1) {
-    try {
-      await movePath(sourcePath, destinationPath, options)
-      return
-    } catch (error) {
-      const transient = ['EBUSY', 'EACCES', 'EPERM'].includes(error?.code)
-      if (!transient || attempt >= retryDelays.length || !fs.existsSync(sourcePath)) throw error
-      await new Promise((resolve) => setTimeout(resolve, retryDelays[attempt]))
-    }
-  }
+  return retryOrganizerMove(movePath, sourcePath, destinationPath, options)
 }
 
 const importOrganizerFiles = async (widgetId, filePaths) => {
@@ -1350,7 +1342,7 @@ const restoreDestinationForFile = (file, sourcePath, isDirectory) => {
 const moveOrganizerFileToRestoreDestination = async (file, sourcePath, isDirectory, options = {}) => {
   const preferredPath = restoreDestinationForFile(file, sourcePath, isDirectory)
   try {
-    await movePath(sourcePath, preferredPath, options)
+    await movePathWithTransientRetry(sourcePath, preferredPath, options)
     return preferredPath
   } catch (preferredError) {
     const fallbackDirectory = path.resolve(organizerReleaseRoot())
@@ -1359,7 +1351,7 @@ const moveOrganizerFileToRestoreDestination = async (file, sourcePath, isDirecto
     }
     const fallbackPath = availableDestination(fallbackDirectory, sourcePath, isDirectory)
     try {
-      await movePath(sourcePath, fallbackPath, options)
+      await movePathWithTransientRetry(sourcePath, fallbackPath, options)
       return fallbackPath
     } catch (fallbackError) {
       throw new Error(`${preferredError.message}；回退到当前用户桌面也失败：${fallbackError.message}`)
@@ -1547,7 +1539,7 @@ const releaseOrganizerFileToDesktop = async (widgetId, filePath) => {
   let releasedPath = sourcePath
   if (pathIsInside(organizerStoragePath(widgetId), sourcePath)) {
     releasedPath = availableDestination(desktopPath, sourcePath, stat.isDirectory())
-    await movePath(sourcePath, releasedPath)
+    await movePathWithTransientRetry(sourcePath, releasedPath)
   }
   const positionRestoration = restoreDesktopIconPosition(
     releasedPath,
@@ -1632,6 +1624,18 @@ const restoreOrganizerFilesToOriginalLocations = async (options = {}) => {
         continue
       }
       const sourcePath = path.resolve(file.path)
+      // A retry after a partial exit must keep memberships already restored by
+      // the preceding attempt and replay their coordinates after any refresh.
+      if (file.temporarilyRestoredOnExit === true && fs.existsSync(sourcePath)
+        && !pathIsInside(organizerStoragePath(widget.id), sourcePath)) {
+        if (preserveOrganizerMembership) restoredFiles.push(file)
+        else removedReferences += 1
+        const savedPosition = positionFor(widget, file)
+        if (pathIsDesktopItem(sourcePath) && savedPosition) iconRestorations.push({
+          names: desktopIconNamesForPath(sourcePath, Boolean(file.isDirectory)), position: savedPosition, required: true,
+        })
+        continue
+      }
       if (!fs.existsSync(sourcePath) || !pathIsInside(organizerStoragePath(widget.id), sourcePath)) {
         removedReferences += 1
         continue
@@ -1661,6 +1665,7 @@ const restoreOrganizerFilesToOriginalLocations = async (options = {}) => {
           restoredFiles.push({
             ...file,
             path: destinationPath,
+            originalDesktopPosition: savedPosition || file.originalDesktopPosition,
             temporarilyRestoredOnExit: true,
           })
         }
@@ -1960,6 +1965,48 @@ const hasPendingOrganizerStorageReconcile = () => Boolean(workspaceState?.widget
   && (Array.isArray(widget.data?.files) ? widget.data.files : [])
     .some((file) => file?.temporarilyRestoredOnExit === true)
 )))
+
+const startOrganizerShortcutUpdates = () => {
+  if (organizerShortcutUpdateTimer || capturePath || desktopHostTest || desktopTrayTest || process.platform !== 'win32') return
+  const check = async () => {
+    try {
+      await enqueueWorkspaceMutation(async () => {
+        if (restoreOnQuitPromise || !workspaceState?.settings.desktopEnabled || snapshotRestoreInProgress) return
+        await reconcileShortcutUpdates({
+          entries: workspaceState.widgets.filter((widget) => widget.kind === 'organizer')
+            .flatMap((widget) => (Array.isArray(widget.data?.files) ? widget.data.files : [])
+              .filter((file) => !isOrganizerShellItem(file) && typeof file.path === 'string'
+                && pathIsInside(organizerStoragePath(widget.id), file.path))
+              .map((file) => ({ widgetId: widget.id, file }))),
+          desktopDirectories: desktopDirectories(),
+          stagingDirectory: path.join(organizerStorageRoot(), '.shortcut-updates'),
+          readShortcut: (filePath) => {
+            try { return shell.readShortcutLink(filePath) } catch { return null }
+          },
+          persist: async ({ widgetId, file }) => {
+            const described = await describePath(file.path)
+            if (!described) throw new Error('更新快捷方式后无法读取文件')
+            const cacheKey = path.resolve(file.path).toLocaleLowerCase()
+            fileIconCache.delete(cacheKey)
+            const iconDataUrl = await loadWindowsShellIconData(file.path).catch(() => '')
+            const updatedFile = { ...file, ...described, id: file.id }
+            if (iconDataUrl) updatedFile.iconDataUrl = iconDataUrl
+            await persistOrganizerReconcileFileProgress(widgetId, file.id, updatedFile)
+            broadcastWorkspace()
+          },
+          onRemoved: (sourcePath, destinationPath) => notifyShellMove(sourcePath, destinationPath, false),
+          onError: (filePath, error) => console.warn(`[organizer] shortcut update deferred for ${path.basename(filePath)}: ${error.message}`),
+        })
+      })
+    } catch (error) {
+      console.warn(`[organizer] shortcut update check failed: ${error.message}`)
+    } finally {
+      // Schedule after completion so a locked shortcut cannot build up queued scans.
+      if (!restoreOnQuitPromise && !quitAfterRestore) organizerShortcutUpdateTimer = setTimeout(check, 3_000)
+    }
+  }
+  organizerShortcutUpdateTimer = setTimeout(check, 3_000)
+}
 
 const scheduleOrganizerStorageReconcileRetry = (attempt = 0, surfacePoll = 0) => {
   if (capturePath || desktopHostTest || desktopTrayTest || !workspaceState?.settings.desktopEnabled) return
@@ -3978,6 +4025,19 @@ const startDesktopPet = () => {
   petFocusHost = createPetFocusHost()
   desktopPet = createDesktopPet({
     focusHost: petFocusHost,
+    organizerHost: createOrganizerAgentHost({
+      directories: () => desktopDirectories().map((directory, index) => ({ path: directory, label: index ? '公共桌面' : '个人桌面' })),
+      read: () => workspaceState, enqueue: enqueueWorkspaceMutation,
+      createWidget: () => createWidget('organizer'), storagePath: organizerStoragePath, availableDestination,
+      movePath: movePathWithTransientRetry, describePath,
+      persist: next => writeJsonAtomically(workspacePath, next),
+      publish: next => { workspaceState = next; syncDesktopWidgetWindows(); broadcastWorkspace() },
+      capturePositions: () => refreshDesktopIconPositions(true), positionFor: desktopIconPositionForPath,
+      iconFor: loadWindowsShellIconData, notifyMoves: moves => notifyShellMoves(moves, { flush: true }),
+      shortcutInfo: filePath => shell.readShortcutLink(filePath),
+      beforeExecute: () => createAutomaticSafetySnapshot('桌宠整理前自动快照'),
+      enabled: () => Boolean(workspaceState?.settings.desktopEnabled && !restoreOnQuitPromise),
+    }),
     initialVisible: true,
     onVisibilityChanged: () => tray?.setContextMenu(buildTrayMenu()),
     onRequestDisable: () => {
@@ -7180,7 +7240,10 @@ const buildOrganizerFileMenu = ({ widgetId, filePath, sourceWindow }) => {
           await createAutomaticSafetySnapshot('移出收纳盒前')
           return releaseOrganizerFile(widgetId, filePath)
         })
-          .catch((error) => console.warn(`[organizer] context-menu release failed: ${error.message}`))
+          .catch((error) => {
+            console.warn(`[organizer] context-menu release failed: ${error.message}`)
+            void dialog.showMessageBox({ type: 'error', title: '未能移出收纳盒', message: organizerReleaseError(error), buttons: ['知道了'] })
+          })
       },
     },
   ])
@@ -7295,7 +7358,7 @@ const registerIpc = () => {
       })
       return { releasedPath: released.releasedPath, error: '' }
     } catch (error) {
-      return { releasedPath: '', error: error.message }
+      return { releasedPath: '', error: organizerReleaseError(error) }
     }
   })
   ipcMain.handle('organizer:release-file-to-desktop', async (_event, widgetId, filePath) => {
@@ -7303,7 +7366,7 @@ const registerIpc = () => {
       const released = await enqueueWorkspaceMutation(() => releaseOrganizerFileToDesktop(widgetId, filePath))
       return { releasedPath: released.releasedPath, error: '' }
     } catch (error) {
-      return { releasedPath: '', error: error.message }
+      return { releasedPath: '', error: organizerReleaseError(error) }
     }
   })
   ipcMain.handle('organizer:show-file-menu', (_event, widgetId, filePath) => {
@@ -8664,6 +8727,7 @@ if (!squirrelStartup && hasPrimaryInstance) app.whenReady().then(async () => {
     createDesktopWidgetWindows()
     createControlWindow()
     scheduleOrganizerStorageReconcileRetry()
+    startOrganizerShortcutUpdates()
     await syncDesktopPetToWorkspace()
     tray?.setContextMenu(buildTrayMenu())
   }
@@ -8705,6 +8769,7 @@ app.on('before-quit', (event) => {
   if (desktopOrganizerBandHealthTimer) clearInterval(desktopOrganizerBandHealthTimer)
   if (desktopWidgetGeometryHealthTimer) clearInterval(desktopWidgetGeometryHealthTimer)
   if (organizerStorageReconcileRetryTimer) clearTimeout(organizerStorageReconcileRetryTimer)
+  if (organizerShortcutUpdateTimer) clearTimeout(organizerShortcutUpdateTimer)
   if (capturePath || desktopHostTest || desktopTrayTest || iconTest || workspaceSnapshotTest || desktopPetSettingsTest || dataPathTest || quitAfterRestore) {
     stopDesktopIconHelper()
     return
@@ -8717,9 +8782,17 @@ app.on('before-quit', (event) => {
   restoreOnQuitPromise = enqueueWorkspaceMutation(async () => {
     await petShutdown
     await createAutomaticSafetySnapshot('退出时自动快照')
-    return restoreOrganizerFilesToOriginalLocations({
-      preserveOrganizerMembership: true,
-    })
+    for (;;) {
+      const result = await restoreOrganizerFilesToOriginalLocations({ preserveOrganizerMembership: true })
+      if (!result.errors.length) return result
+      const choice = await dialog.showMessageBox({
+        type: 'warning', title: '部分文件尚未恢复到桌面',
+        message: '请关闭打开这些文件夹的资源管理器窗口，以及正在使用其中内容的文档或终端，然后重试恢复。',
+        detail: `未恢复的文件仍保存在收纳目录。\n\n${result.errors.join('\n')}`,
+        buttons: ['重试恢复', '仍然退出'], defaultId: 0, cancelId: 1, noLink: true,
+      })
+      if (choice.response !== 0) return result
+    }
   })
     .then((result) => {
       if (result.errors.length) console.warn(`[organizer] exit restore warnings: ${result.errors.join(' | ')}`)

@@ -3,6 +3,7 @@ const fs = require('node:fs')
 const path = require('node:path')
 const { restoreDesktopIconLayout } = require('./desktop-icon-layout-core.cjs')
 const { storedDesktopShellVisibility } = require('./desktop-shell-visibility-core.cjs')
+const { retryOrganizerMove } = require('./organizer-move-core.cjs')
 
 const args = new Map()
 for (let index = 2; index < process.argv.length; index += 2) {
@@ -64,7 +65,7 @@ const availableDestination = (directory, sourcePath, isDirectory) => {
   return destinationPath
 }
 
-const movePath = async (sourcePath, destinationPath) => {
+const movePathOnce = async (sourcePath, destinationPath) => {
   try {
     await fs.promises.rename(sourcePath, destinationPath)
   } catch (error) {
@@ -78,6 +79,8 @@ const movePath = async (sourcePath, destinationPath) => {
     }
   }
 }
+
+const movePath = (sourcePath, destinationPath) => retryOrganizerMove(movePathOnce, sourcePath, destinationPath)
 
 const atomicWriteJson = async (filePath, value) => {
   const tempPath = `${filePath}.guardian-${process.pid}.tmp`
@@ -231,6 +234,12 @@ const restoreAfterAbruptExit = async (session) => {
     const nextFiles = []
     for (const file of files) {
       if (typeof file?.shellClsid === 'string' && file.shellClsid) {
+        if (file.temporarilyRestoredOnExit === true) {
+          const aliases = desktopShellItemAliases.get(file.shellClsid.toLocaleLowerCase()) || []
+          iconRestorations.push({ names: [file.name, ...aliases].filter(Boolean), position: file.originalDesktopPosition, required: true })
+          nextFiles.push(file)
+          continue
+        }
         const visibility = storedDesktopShellVisibility(file)
         const result = await helper.request('shell-item-visibility-set', {
           clsid: file.shellClsid,
@@ -259,6 +268,12 @@ const restoreAfterAbruptExit = async (session) => {
       }
 
       const sourcePath = typeof file?.path === 'string' && file.path ? path.resolve(file.path) : ''
+      // A graceful exit may restore most files but leave one locked item for us.
+      // Preserve all saved coordinates through the guardian's remaining shell work.
+      if (file.temporarilyRestoredOnExit === true && sourcePath && fs.existsSync(sourcePath)
+        && !pathIsInside(storageRoot, sourcePath) && file.originalDesktopPosition) {
+        iconRestorations.push({ names: desktopIconNamesForPath(sourcePath, Boolean(file.isDirectory)), position: file.originalDesktopPosition, required: true })
+      }
       if (!sourcePath || !fs.existsSync(sourcePath) || !pathIsInside(widgetStoragePath, sourcePath)) {
         nextFiles.push(file)
         continue

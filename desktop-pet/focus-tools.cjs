@@ -82,7 +82,7 @@ function readObject(input, start) {
       const array = readArray(input, index)
       value = { type: 'array', value: array, complete: array.complete, end: array.end }
     } else {
-      const number = input.slice(index).match(/^-?\d+/)
+      const number = input.slice(index).match(/^-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?/)
       if (!number) return { fields, complete: false, invalid: index < input.length || invalid, duplicate, end: index }
       const after = index + number[0].length
       const rest = input.slice(after).match(/^\s*([,}])/)

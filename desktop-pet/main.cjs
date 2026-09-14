@@ -5,9 +5,10 @@ const { FocusService } = require('./focus-service.cjs')
 const { ReminderService } = require('./reminder-service.cjs')
 const { randomUUID } = require('node:crypto')
 const { VoiceService, SHORTCUT } = require('./voice-service.cjs')
+const { OrganizerService } = require('./organizer-service.cjs')
 
 function createDesktopPet({ dataDirectory = path.join(app.getPath('userData'), 'desktop-pet'), initialVisible = null,
-  onVisibilityChanged = () => {}, onRequestDisable = null, focusHost = null, voiceModel = undefined } = {}) {
+  onVisibilityChanged = () => {}, onRequestDisable = null, focusHost = null, organizerHost = null, voiceModel = undefined } = {}) {
   let petWindow = null
   let chatWindow = null
   let noticeWindow = null
@@ -26,7 +27,8 @@ function createDesktopPet({ dataDirectory = path.join(app.getPath('userData'), '
   }) : null
   const reminders = focusHost ? new ReminderService({ host: focusHost, directory: dataDirectory,
     onChange: () => harness.emit(), onNotice: event => harness.notifyReminder(event) }) : null
-  const harness = new PetHarness({ directory: dataDirectory, focusTools: focus, reminderTools: reminders, onChange: (state) => {
+  const organizer = organizerHost ? new OrganizerService({ host: organizerHost, directory: dataDirectory, onChange: () => harness.emit() }) : null
+  const harness = new PetHarness({ directory: dataDirectory, focusTools: focus, reminderTools: reminders, organizerTools: organizer, onChange: (state) => {
     if (voiceBubble?.runId && harness.activeRun?.id === voiceBubble.runId) voiceBubble.text = state.reply
     for (const win of [petWindow, chatWindow, noticeWindow, previewWindow, voiceWindow]) if (win && !win.isDestroyed()) win.webContents.send('pet:changed', withVoice(state))
     if (state.focusNotice && state.focusNotice.id !== shownNotice) showNotice(state.focusNotice)
@@ -271,6 +273,15 @@ function createDesktopPet({ dataDirectory = path.join(app.getPath('userData'), '
   handle('pet:model', (model) => { dismissVoice(); harness.setPreferences({ model }); void harness.warmModel() })
   handle('pet:reminder-sound', enabled => harness.setPreferences({ reminderSoundEnabled: enabled }))
   handle('pet:chat-preferences', patch => harness.setChatPreferences(patch))
+  handle('pet:organizer-preferences', input => {
+    if (!organizer) throw new Error('桌面整理暂不可用。')
+    harness.stop('organizer-preferences'); return organizer.savePreferences(input)
+  })
+  handle('pet:organizer-confirm', (planId, fileIds) => {
+    if (!organizer || harness.activeRun) throw new Error('请等待当前方案生成完成。')
+    return organizer.confirm(planId, fileIds, () => !disposed)
+  })
+  handle('pet:organizer-cancel', () => { harness.stop('organizer-cancel'); return organizer?.cancel() })
   handle('pet:send', (text) => { dismissVoice(); return harness.start(text) })
   handle('pet:reset', () => resetChat())
   handle('pet:memory-forget', async ids => {
@@ -367,6 +378,7 @@ function createDesktopPet({ dataDirectory = path.join(app.getPath('userData'), '
       voice.cancel()
       chatSession.setPermissionCheckHandler(null); chatSession.setPermissionRequestHandler(null)
       harness.stop('shutdown')
+      organizer?.cancel()
       harness.clearNotices()
       clearTimeout(noticeTimer)
       clearTimeout(voiceBubbleTimer)

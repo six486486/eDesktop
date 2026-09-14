@@ -22,6 +22,7 @@ export interface PetState {
   reminders?: PetReminders | null
   memory?: PetMemory | null
   chatPreferences?: ChatPreferences
+  organizer?: OrganizerState | null
   voice?: VoiceState
   voiceBubble?: { id: string; phase: VoiceState['phase'] | 'thinking' | 'reply' | 'error'; text?: string; transcript?: string } | null
   meowing?: boolean
@@ -40,6 +41,25 @@ export interface VoiceState {
   shortcut: string
   shortcutAvailable: boolean
   cancelShortcutAvailable?: boolean
+}
+
+export interface OrganizerPreferences { instructions: string; includeFolders: boolean; excludeNames: string[] }
+export interface OrganizerState {
+  revision: number
+  status: 'idle' | 'planning' | 'preview' | 'executing' | 'completed' | 'failed'
+  error: string
+  preferences: OrganizerPreferences
+  skills: { id: string; name: string; description: string; version: number }[]
+  plan: null | {
+    id: string; skillName: string; createdAt: number; expiresAt: number
+    groups: { id: string; title: string; existingOrganizerId: string }[]
+    files: { id: string; name: string; extension: string; isDirectory: boolean; size: number; location: string; modifiedAt: string }[]
+    assignments: { fileId: string; groupId: string; reason: string; confidence: number }[]
+    skipped: { fileId: string; reason: string }[]
+    excluded: { name: string; location: string; reason: string }[]
+    warnings: string[]
+    results: { fileId: string; status: 'moved' | 'failed' | 'skipped'; message: string }[]
+  }
 }
 
 export interface WeatherCity { id: string; name: string; label: string }
@@ -74,6 +94,9 @@ export interface PetAPI {
   setModel: (model: string) => Promise<void>
   setReminderSound: (enabled: boolean) => Promise<void>
   saveChatPreferences: (patch: Partial<ChatPreferences>) => Promise<ChatPreferences>
+  saveOrganizerPreferences: (input: OrganizerPreferences) => Promise<OrganizerState>
+  confirmOrganizer: (planId: string, fileIds: string[]) => Promise<OrganizerState>
+  cancelOrganizer: () => Promise<OrganizerState>
   send: (text: string) => Promise<void>
   reset: () => Promise<PetState>
   forgetMemories: (ids: string[]) => Promise<PetMemory>

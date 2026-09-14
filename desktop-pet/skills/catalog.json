@@ -1,0 +1,4 @@
+[
+  {"id":"desktop-by-type","name":"整理桌面","description":"结合文件用途生成收纳方案，优先使用已有盒子，预览确认后执行。","version":3,"file":"desktop-by-type.md"},
+  {"id":"desktop-by-project","name":"按项目整理桌面","description":"按项目或用途生成收纳方案，优先复用已有盒子，预览确认后执行。","version":3,"file":"desktop-by-project.md"}
+]

@@ -27,6 +27,7 @@ function shapes(context = {}) {
   const ruleObject = properties => ({ type: 'object', additionalProperties: false, required: Object.keys(properties), properties })
   const clocks = context.timePhrases?.length === 1 ? clockCandidates(context.timePhrases[0]) : []
   return {
+    'skill.load': { skillId: choice(require('./skills/catalog.json').map(skill => skill.id)) },
     none: {}, 'focus.start': { minutes: { type: 'integer', minimum: 0, maximum: 240 }, ...(context.memoryEnabled ? { activity: str(40), memoryId } : {}) }, 'focus.stop': {}, 'focus.status': {},
     'weather.update': { city: str(60), time: clocks.length ? choice(['', ...clocks]) : str(5), repeat: choice(['keep', 'daily', 'weekdays']), enabled: choice(['keep', 'on', 'off']) },
     'weather.get': {}, 'reminder.create': { text: str(200), when, timeOfDay, ...(context.memoryEnabled ? { memoryId } : {}) },

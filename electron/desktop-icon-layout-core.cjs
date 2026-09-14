@@ -55,6 +55,7 @@ const inspectDesktopIconLayout = (groups, items) => {
 
   let matched = 0
   let required = 0
+  let misplacedPresent = 0
   const missingRequired = []
   for (const group of groups) {
     const isMatched = group.names.some((name) => {
@@ -62,6 +63,7 @@ const inspectDesktopIconLayout = (groups, items) => {
       return current?.x === group.position.x && current?.y === group.position.y
     })
     if (isMatched) matched += 1
+    else if (group.names.some(name => currentByName.has(name))) misplacedPresent += 1
     if (!group.required) continue
     required += 1
     if (!isMatched) missingRequired.push(group.names)
@@ -71,6 +73,7 @@ const inspectDesktopIconLayout = (groups, items) => {
     matched,
     required,
     missingRequired,
+    misplacedPresent,
     allRequiredMatched: missingRequired.length === 0,
   }
 }
@@ -82,13 +85,14 @@ const restoreDesktopIconLayout = async ({
   delay,
   retryAtMs = defaultRetryAtMs,
   stableMs = 900,
+  now = Date.now,
 }) => {
   const plan = createDesktopIconLayoutPlan(entries)
   if (!plan.positions.length) {
-    return { matched: 0, required: 0, missingRequired: [], allRequiredMatched: true }
+    return { matched: 0, required: 0, missingRequired: [], misplacedPresent: 0, allRequiredMatched: true, stable: true }
   }
 
-  const startedAt = Date.now()
+  const startedAt = now()
   let stableSince = null
   let lastStatus = {
     matched: 0,
@@ -98,20 +102,24 @@ const restoreDesktopIconLayout = async ({
   }
 
   for (const retryAt of retryAtMs) {
-    const waitMs = retryAt - (Date.now() - startedAt)
+    const waitMs = retryAt - (now() - startedAt)
     if (waitMs > 0) await delay(waitMs)
-    await setPositions(plan.positions)
+    // Observe before correcting. Writing first can hide an Explorer rearrangement
+    // between polls and falsely report a continuously stable layout.
     const currentItems = await listPositions()
     lastStatus = inspectDesktopIconLayout(plan.groups, currentItems)
-    if (lastStatus.allRequiredMatched) {
-      if (stableSince === null) stableSince = Date.now()
-      if (Date.now() - stableSince >= stableMs) break
+    if (lastStatus.allRequiredMatched && !lastStatus.misplacedPresent) {
+      if (stableSince === null) stableSince = now()
+      if (now() - stableSince >= stableMs) return { ...lastStatus, stable: true }
     } else {
       stableSince = null
+      await setPositions(plan.positions)
+      lastStatus = inspectDesktopIconLayout(plan.groups, await listPositions())
+      if (lastStatus.allRequiredMatched && !lastStatus.misplacedPresent) stableSince = now()
     }
   }
 
-  return lastStatus
+  return { ...lastStatus, stable: false }
 }
 
 module.exports = {

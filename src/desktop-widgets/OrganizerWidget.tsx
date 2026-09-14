@@ -88,6 +88,7 @@ export function OrganizerWidget({ widget }: { widget: DesktopWidget }) {
   const [dropActive, setDropActive] = useState(false)
   const [draggingFilePath, setDraggingFilePath] = useState('')
   const [selectedFilePath, setSelectedFilePath] = useState('')
+  const [releaseError, setReleaseError] = useState('')
   const [dropTarget, setDropTarget] = useState<{ path: string; edge: 'before' | 'after' } | null>(null)
   const internalDropHandledRef = useRef(false)
   const prepareImportRef = useRef<Promise<boolean> | null>(null)
@@ -269,8 +270,12 @@ export function OrganizerWidget({ widget }: { widget: DesktopWidget }) {
     dragTokenRef.current = ''
     try {
       if (api && droppedOutside && !completedInsideOrganizer) {
-        await api.releaseOrganizerFileToDesktop(widget.id, file.path)
+        setReleaseError('')
+        const result = await api.releaseOrganizerFileToDesktop(widget.id, file.path)
+        setReleaseError(result.error)
       }
+    } catch (error) {
+      setReleaseError(error instanceof Error ? error.message : '未能移出收纳盒')
     } finally {
       delete document.documentElement.dataset.organizerFileDrag
       setDraggingFilePath('')
@@ -312,6 +317,7 @@ export function OrganizerWidget({ widget }: { widget: DesktopWidget }) {
       }}
     >
       {dropActive && <div className="drop-message">松开以加入收纳盒</div>}
+      {releaseError && <p className="organizer-release-error" role="alert" onClick={() => setReleaseError('')}>{releaseError}</p>}
       {orderedFiles.length ? (
         <div className={organizerGridClassName}>
           {orderedFiles.map((file) => (
@@ -398,7 +404,9 @@ export function OrganizerWidget({ widget }: { widget: DesktopWidget }) {
                 className="organizer-file-remove"
                 onClick={(event) => {
                   event.stopPropagation()
-                  void api?.releaseOrganizerFile(widget.id, file.path)
+                  setReleaseError('')
+                  void api?.releaseOrganizerFile(widget.id, file.path).then(result => setReleaseError(result.error))
+                    .catch(error => setReleaseError(error instanceof Error ? error.message : '未能移出收纳盒'))
                 }}
                 aria-label={`移出收纳盒 ${file.name}`}
               >
@@ -423,4 +431,3 @@ export function OrganizerWidget({ widget }: { widget: DesktopWidget }) {
     </div>
   )
 }
-
